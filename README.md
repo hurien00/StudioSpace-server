@@ -59,4 +59,10 @@ CLIENT_URL=http://localhost:3000
 
 ## Deploy on Vercel
 
-The repository includes `vercel.json` and `api/index.js`, so it can be imported as a standalone Vercel project. Add the environment variables above, set `CLIENT_URL` to the deployed frontend URL, and deploy.
+The repository includes a Node entry point (`index.js`), a compatibility
+function (`api/index.js`), and `vercel.json` with `"framework": "node"`, so it
+can be imported as a standalone Vercel project. Add the environment variables
+above, set `CLIENT_URL` to the deployed frontend URL, and deploy.
+
+The deployed API answers on both `/studios` and `/api/studios` (and likewise
+for the other routes), while `/` returns the health check.

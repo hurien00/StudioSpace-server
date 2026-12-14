@@ -12,6 +12,7 @@ import { toNodeHandler } from "better-auth/node";
 const app = express();
 const port = process.env.PORT || 8000;
 
+
 // CLIENT_URL is the deployed frontend URL. It may contain a comma-separated
 // list so a production domain and Vercel preview deployments can both connect.
 const CLIENT_URLS = (process.env.CLIENT_URL || "http://localhost:3000")
@@ -36,6 +37,31 @@ app.use(cors({
 }));
 app.use(express.json({ limit: "8mb" }));
 app.use(cookieParser());
+
+// Vercel's Express runtime calls the exported app directly. Make sure the
+// Mongo connection and routes are ready before any request is routed.
+app.use(async (_req, _res, next) => {
+  try {
+    await init();
+    return next();
+  } catch (error) {
+    console.error("Failed to initialize server:", error);
+    return _res.status(500).json({ message: "Server initialization failed" });
+  }
+});
+
+// Vercel's Express runtime forwards requests to "/" (the whole app) and
+// reserves the "/api" path prefix for serverless functions, so the client
+// talks to `/studios`, `/bookings`, etc. Locally (and via the Vercel
+// function catch-all) the same endpoints are also available under `/api`.
+// Normalise both forms to the `/api/...` routes declared below.
+app.use((req, _res, next) => {
+  const path = req.url.split("?")[0];
+  if (path !== "/" && path !== "/api" && !path.startsWith("/api/")) {
+    req.url = `/api${req.url}`;
+  }
+  next();
+});
 
 const uri = process.env.MONGODB_URI;
 const client = new MongoClient(uri, {
@@ -185,8 +211,12 @@ async function run() {
           image,
           amenities: Array.isArray(amenities) ? amenities : [],
           overview,
-          userName: req.user.name,
+          // Store both naming variants so older listings and newer checks agree.
+          userName: req.user.name || "Studio Owner",
           userEmail: req.user.email,
+          ownerName: req.user.name || "Studio Owner",
+          ownerEmail: req.user.email,
+          rating: 4.9,
           createdAt: new Date()
         };
         const result = await studiosCollection.insertOne(studioData);
@@ -210,7 +240,11 @@ async function run() {
           return res.status(404).send({ message: "Studio not found in database" });
         }
 
-        if (existingStudio.userEmail !== req.user.email) {
+        const isOwner =
+          existingStudio.userEmail === req.user.email ||
+          existingStudio.ownerEmail === req.user.email;
+
+        if (!isOwner) {
           return res.status(403).send({ message: "Forbidden: You are not authorized to edit this studio" });
         }
 
@@ -221,10 +255,15 @@ async function run() {
             title: updatedData.title,
             category: updatedData.category,
             hourlyRate: Number(updatedData.hourlyRate),
+            securityDeposit: Number(updatedData.securityDeposit || 0),
             maxCapacity: Number(updatedData.maxCapacity || 1),
             location: updatedData.location,
             image: updatedData.image,
+            amenities: Array.isArray(updatedData.amenities)
+              ? updatedData.amenities
+              : existingStudio.amenities || [],
             overview: updatedData.overview,
+            updatedAt: new Date(),
           },
         };
         const result = await studiosCollection.updateOne(filter, updateDoc);
@@ -248,7 +287,11 @@ async function run() {
           return res.status(404).send({ message: "Studio not found in database" });
         }
 
-        if (existingStudio.userEmail !== req.user.email) {
+        const isOwner =
+          existingStudio.userEmail === req.user.email ||
+          existingStudio.ownerEmail === req.user.email;
+
+        if (!isOwner) {
           return res.status(403).send({ message: "Forbidden: You are not authorized to delete this studio" });
         }
 
@@ -271,19 +314,44 @@ async function run() {
           return res.status(400).send({ message: "Required booking fields (studioId, date, startTime, hours) are missing" });
         }
 
-        const [startHour, startMinute] = startTime.split(":").map(Number);
+        if (!ObjectId.isValid(studioId)) {
+          return res.status(400).send({ message: "Invalid studio ID format" });
+        }
+
+        const numberOfHours = Number(hours);
+        if (!Number.isFinite(numberOfHours) || numberOfHours < 1 || numberOfHours > 24) {
+          return res.status(400).send({ message: "Booking duration must be between 1 and 24 hours" });
+        }
+
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date))) {
+          return res.status(400).send({ message: "Please provide a valid booking date (YYYY-MM-DD)" });
+        }
+
+        if (!/^\d{2}:\d{2}$/.test(String(startTime))) {
+          return res.status(400).send({ message: "Please provide a valid start time (HH:MM)" });
+        }
+
+        const studio = await studiosCollection.findOne({ _id: new ObjectId(studioId) });
+        if (!studio) {
+          return res.status(404).send({ message: "Studio not found in database" });
+        }
+
+        const [startHour, startMinute] = String(startTime).split(":").map(Number);
         const newBookingStartMinutes = startHour * 60 + startMinute;
-        const newBookingEndMinutes = newBookingStartMinutes + Number(hours) * 60;
+        const newBookingEndMinutes = newBookingStartMinutes + numberOfHours * 60;
 
         const existingBookings = await bookingsCollection.find({
-          studioId: studioId,
+          $or: [
+            { studioId: studioId },
+            { studioId: new ObjectId(studioId) },
+          ],
           date: date,
           status: { $in: ["Pending", "Confirmed"] }
         }).toArray();
 
         for (const existing of existingBookings) {
           if (existing.startTime && existing.hours) {
-            const [exStartH, exStartM] = existing.startTime.split(":").map(Number);
+            const [exStartH, exStartM] = String(existing.startTime).split(":").map(Number);
             const existingStartMinutes = exStartH * 60 + exStartM;
             const existingEndMinutes = existingStartMinutes + Number(existing.hours) * 60;
 
@@ -299,10 +367,19 @@ async function run() {
           }
         }
 
+        const hourlyRate = Number(studio.hourlyRate ?? studio.price ?? 0);
+
         const newBooking = {
-          ...bookingData,
-          hours: Number(hours),
-          totalPrice: Number(bookingData.totalPrice || 0),
+          studioId,
+          studioTitle: studio.title,
+          studioImage: studio.image,
+          location: studio.location,
+          date,
+          startTime,
+          hours: numberOfHours,
+          timeSlot: `${startTime} (${numberOfHours} Hours)`,
+          hourlyRate,
+          totalPrice: hourlyRate * numberOfHours,
           userEmail: req.user.email,
           userName: req.user.name || "User",
           status: "Pending",
@@ -338,14 +415,17 @@ async function run() {
         const filter = {
           _id: new ObjectId(id),
           userEmail: req.user.email,
+          status: "Pending",
         };
         const updateDoc = {
-          $set: { status: "Cancelled" }
+          $set: { status: "Cancelled", cancelledAt: new Date() }
         };
 
         const result = await bookingsCollection.updateOne(filter, updateDoc);
         if (result.matchedCount === 0) {
-          return res.status(404).send({ message: "Booking not found" });
+          return res.status(404).send({
+            message: "Only your own pending bookings can be cancelled",
+          });
         }
 
         return res.status(200).send({ message: "Booking cancelled successfully", result });
