@@ -79,6 +79,7 @@ async function run() {
     const studiosCollection = db.collection("studios");
     const usersCollection = db.collection("users");
     const bookingsCollection = db.collection("bookings");
+    const wishlistsCollection = db.collection("wishlists");
 
     console.log("Successfully connected to MongoDB!");
 
@@ -432,6 +433,73 @@ async function run() {
       } catch (error) {
         console.error("Error cancelling booking:", error);
         return res.status(500).send({ message: "Failed to cancel booking" });
+      }
+    });
+
+    app.get('/api/wishlist', verifyToken, async (req, res) => {
+      try {
+        const wishlist = await wishlistsCollection
+          .find({ userEmail: req.user.email })
+          .sort({ createdAt: -1 })
+          .toArray();
+
+        const studioIds = wishlist
+          .map((item) => item.studioId)
+          .filter((id) => ObjectId.isValid(id))
+          .map((id) => new ObjectId(id));
+
+        const studioList = studioIds.length
+          ? await studiosCollection.find({ _id: { $in: studioIds } }).toArray()
+          : [];
+
+        return res.status(200).send({ items: wishlist, studios: studioList });
+      } catch (error) {
+        console.error("Error fetching wishlist:", error);
+        return res.status(500).send({ message: "Failed to fetch wishlist" });
+      }
+    });
+
+    // Toggle a studio in the signed-in user's MongoDB wishlist.
+    app.post('/api/wishlist/:studioId', verifyToken, async (req, res) => {
+      try {
+        const { studioId } = req.params;
+        if (!ObjectId.isValid(studioId)) {
+          return res.status(400).send({ message: "Invalid studio ID format" });
+        }
+
+        const studio = await studiosCollection.findOne({
+          _id: new ObjectId(studioId),
+        });
+        if (!studio) {
+          return res.status(404).send({ message: "Studio not found in database" });
+        }
+
+        const existing = await wishlistsCollection.findOne({
+          userEmail: req.user.email,
+          studioId,
+        });
+
+        if (existing) {
+          await wishlistsCollection.deleteOne({ _id: existing._id });
+          return res.status(200).send({
+            saved: false,
+            message: "Removed from wishlist",
+          });
+        }
+
+        await wishlistsCollection.insertOne({
+          userEmail: req.user.email,
+          studioId,
+          createdAt: new Date(),
+        });
+
+        return res.status(201).send({
+          saved: true,
+          message: "Saved to wishlist",
+        });
+      } catch (error) {
+        console.error("Error updating wishlist:", error);
+        return res.status(500).send({ message: "Failed to update wishlist" });
       }
     });
 
